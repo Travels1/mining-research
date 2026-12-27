@@ -1,0 +1,2 @@
+PASS 192 differential cases; both 32x768 and 32x512, signed packing, duplicate samples, saturation, modulo folding.
+CPU algebra only; CUDA neither built nor executed.

@@ -1,0 +1,114 @@
+--- a/pow/gpu/nebhash2_table_cuda.cu
++++ b/pow/gpu/nebhash2_table_cuda.cu
+@@ -8,6 +8,7 @@
+ // factors of its 16 rows, transposed so that one entry of a linear layer is four dp4a, sums, clips, and hashes.
+ #include "nebhash2_table_cuda.h"
+ #include <cuda_runtime.h>
++#include <mma.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <thread>
+@@ -18,6 +19,15 @@
+ #define THREADS 256
+ #endif
+ #define CHUNK 65536u  // attempts per launch
++// Experimental INT8 WMMA path; each warp owns a 16 x 16 output tile.
++// Require full warps and keep each tile in separate, 32-byte-aligned scratch.
++static_assert(THREADS % 32 == 0, "THREADS must contain full warps");
++static constexpr int TILE_WORDS = 16 * 16;
++static constexpr int TILE_SCRATCH_WORDS = (THREADS / 32) * TILE_WORDS;
++static inline size_t table_shared_bytes(int words) {
++  return (size_t)((words + 7) & ~7) * sizeof(int32_t)
++       + (size_t)TILE_SCRATCH_WORDS * sizeof(int32_t);
++}
+ 
+ __device__ __forceinline__ uint32_t rotl32(uint32_t x, int n) { return (x << n) | (x >> (32 - n)); }
+ __device__ __forceinline__ uint32_t rotr32(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
+@@ -93,7 +103,7 @@
+                                                         const uint32_t *__restrict__ h0, uint32_t start,
+                                                         const uint32_t *__restrict__ bound, uint32_t *hits,
+                                                         uint32_t max_hits, uint32_t slot, uint32_t *digests) {
+-  extern __shared__ int32_t S[];  // per linear layer: cout x 4 words of errors, cin x 4 words of inputs
++  extern __shared__ __align__(32) int32_t S[];  // factors followed by per-warp output scratch
+   __shared__ uint32_t key[8], idx[NEB_NB], lanes[8];
+   const int tid = threadIdx.x;
+   const uint32_t nonce = start + blockIdx.x;
+@@ -130,6 +140,44 @@
+     const uint32_t base = 7919u * (uint32_t)(i + 1);
+     if (P.kind[i] == LINEAR) {
+       const int cin = P.cin[i], cout = P.cout[i];
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++      // Factors are [output,input feature][16 samples] as packed signed bytes.
++      // A: row-major [cout,16]. B: column-major [16,cin]. C = A*B in int32.
++      // All tests are block-uniform; the tiny final layer uses original DP4A.
++      if (cin % 16 == 0 && cout % 16 == 0 &&
++          P.sh_d[i] % 8 == 0 && P.sh_in[i] % 8 == 0) {
++        namespace w = nvcuda::wmma;
++        const int warp = tid / 32, wlane = tid % 32;
++        const int nt = cin / 16;
++        int32_t *tile = S + ((P.shared_words + 7) & ~7) + warp * TILE_WORDS;
++        for (int t = warp; t < (cout / 16) * nt; t += THREADS / 32) {
++          const int o0 = (t / nt) * 16, q0 = (t % nt) * 16;
++          w::fragment<w::matrix_a, 16, 16, 16, signed char, w::row_major> a;
++          w::fragment<w::matrix_b, 16, 16, 16, signed char, w::col_major> b;
++          w::fragment<w::accumulator, 16, 16, 16, int> c;
++          w::fill_fragment(c, 0);
++          w::load_matrix_sync(a, reinterpret_cast<const signed char *>(S + P.sh_d[i] + 4 * o0), 16);
++          w::load_matrix_sync(b, reinterpret_cast<const signed char *>(S + P.sh_in[i] + 4 * q0), 16);
++          w::mma_sync(c, a, b, c);
++          w::store_matrix_sync(tile, c, 16, w::mem_row_major);
++          __syncwarp();
++          // Consume exact gradients in reference row-major order; clip only
++          // after the 16 products, then preserve XOR and modulo-2^32 folding.
++          // For complete tiles, f mod 8 is constant for each thread.
++          uint32_t acc = 0;
++          #pragma unroll
++          for (int j = wlane; j < TILE_WORDS; j += 32) {
++            const uint32_t f = (uint32_t)((o0 + j / 16) * cin + q0 + j % 16);
++            const int G = tile[j];
++            const int cg = G < -CLIPV ? -CLIPV : (G > CLIPV ? CLIPV : G);
++            acc += (uint32_t)cg ^ (f + base);
++          }
++          lane[wlane & 7] += acc;
++          __syncwarp();
++        }
++        continue;
++      }
++#endif
+       for (int o = 0; o < cout; o++) {
+         const int32_t *d = S + P.sh_d[i] + 4 * o;
+         const int32_t d0 = d[0], d1 = d[1], d2 = d[2], d3 = d[3];
+@@ -161,7 +209,15 @@
+       }
+     }
+   }
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++  // Reduce unsigned modulo-2^32 lane totals per warp, not 256 contenders.
++  for (int k = 0; k < 8; k++) {
++    const uint32_t sum = __reduce_add_sync(0xffffffffu, lane[k]);
++    if ((tid & 31) == 0) atomicAdd(&lanes[k], sum);
++  }
++#else
+   for (int k = 0; k < 8; k++) atomicAdd(&lanes[k], lane[k]);
++#endif
+   __syncthreads();
+   if (tid == 0 && digests) {
+     // the digest of the slot, for a ticket that covers every slot (combined_cuda.h)
+@@ -326,7 +382,7 @@
+   TRY(cudaMemset(s->d_hits, 0, 4));
+   for (uint32_t done = 0; done < count; done += CHUNK) {
+     const uint32_t part = count - done < CHUNK ? count - done : CHUNK;
+-    table_kernel<<<part, THREADS, (size_t)s->plan.shared_words * 4>>>(s->d_rows, s->n, s->d_header, start + done, s->d_bound,
++    table_kernel<<<part, THREADS, table_shared_bytes(s->plan.shared_words)>>>(s->d_rows, s->n, s->d_header, start + done, s->d_bound,
+                                                                       s->d_hits, s->max_hits, 0, NULL);
+     TRY(cudaGetLastError());
+   }
+@@ -346,7 +402,7 @@
+   TRY(cudaMemcpy(s->d_header, header, 80, cudaMemcpyHostToDevice));
+   for (uint32_t done = 0; done < count; done += CHUNK) {
+     const uint32_t part = count - done < CHUNK ? count - done : CHUNK;
+-    table_kernel<<<part, THREADS, (size_t)s->plan.shared_words * 4>>>(s->d_rows, s->n, s->d_header, start + done, s->d_bound,
++    table_kernel<<<part, THREADS, table_shared_bytes(s->plan.shared_words)>>>(s->d_rows, s->n, s->d_header, start + done, s->d_bound,
+                                                                       s->d_hits, s->max_hits, slot, d_digests + 8 * (size_t)done);
+     TRY(cudaGetLastError());
+   }
